@@ -71,6 +71,14 @@ const SINK_MS = 1800
 // While /snow pins or demos the weather, this wins over the live figures.
 let pinned: Weather | null = null
 let demoTimers: { cancel: () => void }[] = []
+// Only the desktop and mobile apps draw the scene. Until one of them is
+// attached the mod stays asleep: no status line, no /snow, no timers, so a
+// terminal session looks as it does without the mod.
+let awake = false
+let ticker: { cancel: () => void } | null = null
+let hasCommand = false
+
+const drawsScene = (surface: string) => surface === 'desktop' || surface === 'mobile'
 
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v))
 
@@ -90,6 +98,7 @@ function target(): Weather {
 // Never throws: the hooks that call it sit in front of tool calls, prompts
 // and notifications, and the weather must never hold any of those up.
 async function refresh($: EngineInterface): Promise<void> {
+  if (!awake) return
   try {
     let next = target()
     const now = await read($, weather)
@@ -170,39 +179,98 @@ const DEMO: Weather[] = [
 ]
 const STEP_MS = 3500
 
-export const register: Register = on => {
-  on('session.start', async ($, e, next) => {
-    const unpainted = problems.find(line => line.startsWith("Desktop won't paint"))
-    if (unpainted !== undefined) {
-      $.ui.log(unpainted)
-    }
-    const set = await $.theme.set(LOOK)
-    if (!set.isDrawn) {
-      $.ui.log(`winter-fairyland: ${set.reason}`)
-    }
-    // A (re)load happens between turns, when Claude waits for the person, but
-    // the module's flags start over; so start out waiting, reindeer showing.
-    waiting = !mainRunning
-    try {
-      const usage = await $.session.usage()
-      contextShare = clamp((usage.context.percent ?? 0) / 100, 0, 1)
-    } catch {
-      // no figures yet
-    }
+// An app is attached: bring up the status line, /snow and the timers.
+async function wake($: EngineInterface): Promise<void> {
+  if (awake) return
+  awake = true
+  const unpainted = problems.find(line => line.startsWith("Desktop won't paint"))
+  if (unpainted !== undefined) {
+    $.ui.log(unpainted)
+  }
+  try {
+    const usage = await $.session.usage()
+    contextShare = clamp((usage.context.percent ?? 0) / 100, 0, 1)
+  } catch {
+    // no figures yet
+  }
+  if (!hasCommand) {
+    hasCommand = true
     await $.command.register({
       name: 'snow',
       description: 'Winter fairyland: "demo" runs through every snowfall and drift level; "<snow 0-6> <drift 0-5>" pins one; "live" goes back to real workload; "sleigh" sends Santa across now',
     })
-    sleighStart = 0
-    scheduleSleigh($, 60_000 + Math.random() * 120_000)
-    $.clock.every(2500, () => {
-      activity *= 0.8
-      if (activity < 0.01) activity = 0
-      void refresh($)
-    })
-    await refresh($)
+  }
+  sleighStart = 0
+  scheduleSleigh($, 60_000 + Math.random() * 120_000)
+  ticker = $.clock.every(2500, () => {
+    activity *= 0.8
+    if (activity < 0.01) activity = 0
+    void refresh($)
+  })
+  await refresh($)
+}
+
+// The last app left: stop the timers and take the status line back down.
+function rest($: EngineInterface): void {
+  if (!awake) return
+  awake = false
+  ticker?.cancel()
+  ticker = null
+  stopSleigh()
+  stopDemo()
+  leaveTimer?.cancel()
+  leaveTimer = null
+  leaving = false
+  frozen = null
+  pinned = null
+  sleighStart = 0
+  $.ui.status(undefined)
+}
+
+// Wakes or rests by who is attached now. Never throws.
+async function settle($: EngineInterface): Promise<void> {
+  try {
+    if ((await $.session.surfaces()).some(drawsScene)) {
+      await wake($)
+    } else {
+      rest($)
+    }
+  } catch {
+    // stay as it is
+  }
+}
+
+export const register: Register = on => {
+  on('session.start', async ($, e, next) => {
+    // The look stands for the session, so an app that attaches later draws it;
+    // the terminal and editors draw none of it.
+    await $.theme.set(LOOK)
+    // A (re)load happens between turns, when Claude waits for the person, but
+    // the module's flags start over; so start out waiting, reindeer showing.
+    waiting = !mainRunning
+    await settle($)
 
     return next(e)
+  })
+
+  on('session.attach', async ($, e, next) => {
+    if (drawsScene(e.surface)) {
+      try {
+        await wake($)
+      } catch {
+        // the scene still draws without the extras
+      }
+    }
+    return next(e)
+  })
+
+  on('session.detach', async ($, e, next) => {
+    const result = await next(e)
+    if (e.reason === 'detach') {
+      // once the roster has dropped the client that left
+      $.clock.after(250, () => void settle($))
+    }
+    return result
   })
 
   on('session.measure', async ($, e, next) => {
@@ -271,6 +339,9 @@ export const register: Register = on => {
   })
 
   on('command.run', { command: 'snow' }, async ($, e) => {
+    if (!awake) {
+      return { text: 'The winter scene draws only in the desktop and mobile apps, and none is attached now.' }
+    }
     const args = e.args.trim().toLowerCase()
     if (args === 'sleigh') {
       await flySleigh($)
@@ -312,6 +383,8 @@ export const register: Register = on => {
     if ((e.surface !== 'desktop' && e.surface !== 'mobile') || e.props.scene !== SCENE) {
       return next(e)
     }
+    // An app that draws before it says it attached still wakes the mod.
+    if (!awake) void wake($).catch(() => {})
     const { Svg } = $.ui.resolve(e)
     const w = await read($, weather)
     const now = await $.clock.now()
