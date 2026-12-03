@@ -41,4 +41,4 @@ The status line shows the current level, for example `❄❄❄ snowfall 3/6 · 
 
 ## Notes
 
-The terminal and editor extensions don't draw themes, so the scene shows only in the desktop and mobile apps.
+The terminal and editor extensions don't draw themes, so the scene shows only in the desktop and mobile apps. In a session with neither app attached the mod stays asleep: no status line, no `/snow` command and no timers. It wakes when an app attaches and goes back to sleep when the last one leaves.
